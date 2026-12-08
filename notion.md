@@ -1,10 +1,17 @@
-Для файла .xlsb нужны Python 3 и библиотека pyxlsb. Конвертировать файл в .xlsx не нужно. Документация pyxlsb
+Скрипт создаст обычный Excel-файл Документы_отчет.xlsx рядом с исходным .xlsb. В нём будут два листа:
+
+- Проверка — все строки листа ОСНОВНАЯ, где заполнен столбец C или D. Первые три столбца — Децимальный номер, Кол-во листов и Тип. В третьем столбце появится слово «Спецификация», если номер соответствует формату и его средняя часть начинается с цифры, отличной от 7. Четвёртый столбец содержит номер строки исходного Excel для сверки.
+- Отчёт — количество подходящих строк по группам 0, 1–3, 4–10, 11–30 и 31 и более. Пустые и некорректные значения в D считаются отдельно, чтобы было видно, какие данные требуют проверки.
 
 Сохрани код как count_sheets.py:
 ```
 import argparse
 import re
+from math import isfinite
+from pathlib import Path
 
+from openpyxl import Workbook
+from openpyxl.styles import Font
 from pyxlsb import open_workbook
 
 
@@ -13,72 +20,140 @@ DOCUMENT_NUMBER = re.compile(
 )
 
 
+def is_blank(value):
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def is_specification(value):
+    if not isinstance(value, str):
+        return False
+    match = DOCUMENT_NUMBER.fullmatch(value.strip())
+    return match is not None and not match.group(1).startswith("7")
+
+
+def sheet_count_group(value):
+    if is_blank(value):
+        return "Пусто в D"
+
+    if isinstance(value, str):
+        value = value.strip()
+        if not re.fullmatch(r"[0-9]+", value):
+            return "Некорректное значение в D"
+        value = int(value)
+
+    if type(value) not in (int, float) or value < 0:
+        return "Некорректное значение в D"
+    if isinstance(value, float) and (not isfinite(value) or not value.is_integer()):
+        return "Некорректное значение в D"
+
+    if value == 0:
+        return "0 листов"
+    if value <= 3:
+        return "1–3 листа"
+    if value <= 10:
+        return "4–10 листов"
+    if value <= 30:
+        return "11–30 листов"
+    return "31 лист и более"
+
+
 def main():
     parser = argparse.ArgumentParser(
-        description="Подсчёт номеров КД по количеству листов"
+        description="Создаёт Excel-отчёт по листу ОСНОВНАЯ из файла .xlsb"
     )
-    parser.add_argument("file", help="Путь к файлу Excel (.xlsb)")
+    parser.add_argument("file", type=Path, help="Исходный файл .xlsb")
     args = parser.parse_args()
 
-    counts = {"1–3": 0, "4–10": 0, "11–30": 0, "31 и более": 0}
-    invalid_rows = []
+    source = args.file
+    output = source.with_name(f"{source.stem}_отчет.xlsx")
+    counts = {
+        "0 листов": 0,
+        "1–3 листа": 0,
+        "4–10 листов": 0,
+        "11–30 листов": 0,
+        "31 лист и более": 0,
+        "Пусто в D": 0,
+        "Некорректное значение в D": 0,
+    }
 
-    with open_workbook(args.file) as workbook:
-        with workbook.get_sheet(1) as sheet:
+    result = Workbook()
+    details = result.active
+    details.title = "Проверка"
+    details.append([
+        "Децимальный номер",
+        "Кол-во листов",
+        "Тип",
+        "Строка в исходном файле",
+    ])
+    report = result.create_sheet("Отчёт")
+    report.append(["Количество листов", "Спецификаций, шт."])
+
+    with open_workbook(str(source)) as workbook:
+        if "ОСНОВНАЯ" not in workbook.sheets:
+            parser.exit(
+                1,
+                f"Лист «ОСНОВНАЯ» не найден. Листы в книге: "
+                f"{', '.join(workbook.sheets)}\n",
+            )
+
+        with workbook.get_sheet("ОСНОВНАЯ") as sheet:
             for row in sheet.rows(sparse=True):
-                if len(row) < 3:
+                cells = {cell.c: cell for cell in row if cell.c in (2, 3)}
+                number_cell = cells.get(2)  # Столбец C
+                sheets_cell = cells.get(3)  # Столбец D
+
+                number = number_cell.v if number_cell is not None else None
+                sheet_count = sheets_cell.v if sheets_cell is not None else None
+
+                if is_blank(number) and is_blank(sheet_count):
                     continue
 
-                document_number = row[2].v  # Столбец C
-                if not isinstance(document_number, str):
-                    continue
+                specification = is_specification(number)
+                details.append([
+                    number,
+                    sheet_count,
+                    "Спецификация" if specification else None,
+                    row[0].r + 1,
+                ])
 
-                match = DOCUMENT_NUMBER.fullmatch(document_number.strip())
-                if match is None or match.group(1).startswith("7"):
-                    continue
+                # Сохраняем исходный текст как текст, даже если он начинается с "=".
+                for cell in details[details.max_row][:2]:
+                    if isinstance(cell.value, str):
+                        cell.data_type = "s"
 
-                sheet_count = row[3].v if len(row) >= 4 else None  # Столбец D
-                if isinstance(sheet_count, str):
-                    sheet_count = sheet_count.strip()
-                    if re.fullmatch(r"[0-9]+", sheet_count):
-                        sheet_count = int(sheet_count)
+                if specification:
+                    counts[sheet_count_group(sheet_count)] += 1
 
-                if (
-                    type(sheet_count) not in (int, float)
-                    or sheet_count < 1
-                    or sheet_count % 1 != 0
-                ):
-                    invalid_rows.append(row[2].r + 1)
-                    continue
+    for label, count in counts.items():
+        report.append([label, count])
+    report.append(["Всего спецификаций", sum(counts.values())])
 
-                if sheet_count <= 3:
-                    counts["1–3"] += 1
-                elif sheet_count <= 10:
-                    counts["4–10"] += 1
-                elif sheet_count <= 30:
-                    counts["11–30"] += 1
-                else:
-                    counts["31 и более"] += 1
+    for sheet in (details, report):
+        sheet.freeze_panes = "A2"
+        for cell in sheet[1]:
+            cell.font = Font(bold=True)
 
-    for group, count in counts.items():
-        print(f"{group} листов — {count} шт.")
+    details.auto_filter.ref = details.dimensions
+    for column, width in {"A": 28, "B": 17, "C": 22, "D": 29}.items():
+        details.column_dimensions[column].width = width
+    report.column_dimensions["A"].width = 35
+    report.column_dimensions["B"].width = 23
 
-    print(f"Всего учтено — {sum(counts.values())} шт.")
+    try:
+        with output.open("xb") as output_file:
+            result.save(output_file)
+    except FileExistsError:
+        parser.exit(1, f"Отчёт уже существует: {output.resolve()}\n")
 
-    if invalid_rows:
-        rows_text = ", ".join(map(str, invalid_rows))
-        print(f"Проверь количество листов в столбце D в строках {rows_text}.")
+    print(f"Отчёт сохранён: {output.resolve()}")
 
 
 if __name__ == "__main__":
     main()
 ```
+В Windows PowerShell, в папке со скриптом и исходным файлом, выполни:
 
-В Windows PowerShell открой папку со скриптом и Excel-файлом. Установи библиотеку один раз, затем запусти скрипт с именем своего файла:
+py -m pip install pyxlsb openpyxl
+py .\count_sheets.py "Документы.xlsb"
 
-`py -m pip install pyxlsb`
-`py .\count_sheets.py "Документы.xlsb"`
-
-Если py не найден, попробуй python вместо py. Если обе команды недоступны, сначала установи Python 3.
-
-Скрипт читает первый лист книги. Он учитывает номера из C с исполнением -01, -02 и без исполнения, пропускает номера со средней частью на 7 и считает каждую подходящую строку за 1 шт. в группе по количеству листов из D
+Установку библиотек достаточно выполнить один раз. Для повторного запуска с тем же исходным файлом сначала переименуй предыдущий отчёт. На листе Проверка можно отфильтровать столбец Тип по слову «Спецификация» и сверить каждую строку с исходником.
