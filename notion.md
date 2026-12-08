@@ -1,7 +1,7 @@
 Для файла .xlsb нужны Python 3 и библиотека pyxlsb. Конвертировать файл в .xlsx не нужно. Документация pyxlsb
 
 Сохрани код как count_sheets.py:
-
+```
 import argparse
 import re
 
@@ -72,11 +72,12 @@ def main():
 
 if __name__ == "__main__":
     main()
+```
 
 В Windows PowerShell открой папку со скриптом и Excel-файлом. Установи библиотеку один раз, затем запусти скрипт с именем своего файла:
 
-py -m pip install pyxlsb
-py .\count_sheets.py "Документы.xlsb"
+`py -m pip install pyxlsb`
+`py .\count_sheets.py "Документы.xlsb"`
 
 Если py не найден, попробуй python вместо py. Если обе команды недоступны, сначала установи Python 3.
 
